@@ -195,7 +195,30 @@ jobs:
           for path in codesign_patched:
               print("Patched active rules_apple codesigning guard:", path)
           PY
-          build_telegram 2>&1 | tee "$GITHUB_WORKSPACE/telegram-build.log"
+          # The full log goes to a file: the live view stalls on very long output. Here, one line a
+          # minute. A build silent for 40 minutes is stopped, so that its cache is still saved.
+          LOG="$GITHUB_WORKSPACE/telegram-build.log"
+          build_telegram > "$LOG" 2>&1 &
+          PID=$!
+          SIZE=0; QUIET=0
+          while kill -0 "$PID" 2>/dev/null; do
+            sleep 60
+            NOW=$(stat -f %z "$LOG")
+            if [ "$NOW" = "$SIZE" ]; then QUIET=$((QUIET + 1)); else QUIET=0; fi
+            SIZE=$NOW
+            echo "$(date -u +%H:%M) quiet ${QUIET}m $(grep -aE '^\[[0-9,]+ / [0-9,]+\]' "$LOG" | tail -n 1 | cut -c1-200)"
+            if [ "$QUIET" -ge 5 ] && [ $((QUIET % 5)) = 0 ]; then
+              ps -Ao pcpu,rss,etime,comm -r | head -n 6
+              sysctl -n vm.swapusage
+            fi
+            if [ "$QUIET" -ge 40 ]; then
+              echo "::error::The build printed nothing for 40 minutes and was stopped"
+              "$BAZEL" shutdown & sleep 20
+              pkill -P "$PID"; kill "$PID" 2>/dev/null; pkill -f bazel
+              exit 1
+            fi
+          done
+          if ! wait "$PID"; then tail -n 60 "$LOG"; exit 1; fi
 
       - name: Show compiler errors
         if: failure()

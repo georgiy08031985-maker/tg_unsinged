@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   build:
+    # The only hosted image with Xcode 27.1; it is often busy, see retry.yml.
     runs-on: xcode-27
     timeout-minutes: 360
     steps:

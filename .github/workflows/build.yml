@@ -1,0 +1,239 @@
+name: Build offline demo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "patch/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two expensive Telegram builds at the same time.
+concurrency:
+  group: telegram-ios-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Checkout official Telegram 13.5 source
+        uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Telegram-iOS
+          ref: 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+          path: Telegram-iOS
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply offline demo changes
+        run: python3 patch/apply.py Telegram-iOS
+
+      - name: Restore Bazel build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: telegram-bazel-xcode27-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            telegram-bazel-xcode27-
+
+      - name: Check toolchain
+        run: |
+          set -euxo pipefail
+          sw_vers
+          xcodebuild -version
+          python3 --version
+
+      - name: Create local Telegram build configuration
+        working-directory: Telegram-iOS
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          config = {
+              "bundle_id": "org.telegram.Telegram",
+              "api_id": "1",
+              "api_hash": "0" * 32,
+              "team_id": "0000000000",
+              "is_internal_build": "true",
+              "is_appstore_build": "false",
+              "appstore_id": "0",
+              "app_specific_url_scheme": "tg",
+              "premium_iap_product_id": "",
+              "enable_siri": False,
+              "enable_icloud": False
+          }
+          with open("telegram-local-configuration.json", "w") as f:
+              json.dump(config, f)
+          PY
+
+      - name: Configure profile-free build path
+        working-directory: Telegram-iOS
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("build-system/Make/Make.py")
+          source = p.read_text()
+          start = source.find("def resolve_codesigning(")
+          end = source.find("def resolve_configuration(", start)
+          if start < 0 or end < 0 or end <= start:
+              raise SystemExit("Could not safely locate resolve_codesigning() boundaries")
+          replacement = """def resolve_codesigning(arguments, base_path, build_configuration, provisioning_profiles_path, additional_codesigning_output_path) -> ResolvedCodesigningData:
+              # Build-only path: deliberately skip loading certificates and provisioning profiles.
+              return ResolvedCodesigningData(aps_environment='', use_xcode_managed_codesigning=False)
+
+
+          """
+          patched = source[:start] + replacement + source[end:]
+          hook = "    bazel_command_line.set_custom_target(arguments.target)"
+          if patched.count(hook) != 1:
+              raise SystemExit("Could not uniquely locate Bazel build configuration hook")
+          patched = patched.replace(hook, hook + "\n    bazel_command_line.set_disable_provisioning_profiles()", 1)
+          # Enable Telegram's existing Bazel setting that removes provisioning-profile dependencies.
+          # Omit embedded app extensions: rules_apple still insists on profiles for ios_extension
+          # even when Telegram's disableProvisioningProfiles flag selects None.
+          build_hook = "        combined_arguments += ['build']"
+          if patched.count(build_hook) != 1:
+              raise SystemExit("Could not uniquely locate Bazel build invocation")
+          patched = patched.replace(
+              build_hook,
+              build_hook + "\n        combined_arguments += ['--//Telegram:disableExtensions']",
+              1
+          )
+          compile(patched, str(p), "exec")
+          p.write_text(patched)
+          PY
+
+      - name: Build unsigned device IPA
+        working-directory: Telegram-iOS
+        run: |
+          set -uo pipefail
+          build_telegram() {
+            python3 -u build-system/Make/Make.py \
+              --overrideXcodeVersion \
+              --cacheDir="$HOME/telegram-bazel-cache" \
+              build \
+              --configurationPath="$PWD/telegram-local-configuration.json" \
+              --xcodeManagedCodesigning \
+              --buildNumber=100001 \
+              --configuration=release_arm64 \
+              --outputBuildArtifactsPath="$GITHUB_WORKSPACE/out"
+          }
+          # First analysis downloads and materializes the pinned rules_apple repository.
+          build_telegram 2>&1 | tee "$GITHUB_WORKSPACE/telegram-bootstrap.log" || true
+          BAZEL="$(find build-input -maxdepth 1 -type f -name 'bazel-*' -print -quit)"
+          test -n "$BAZEL"
+          OUTPUT_BASE="$("$BAZEL" info output_base)"
+          python3 - "$OUTPUT_BASE/external" <<'PY'
+          import os, sys, re
+          root = sys.argv[1]
+          phrase = "Building for device, but no provisioning_profile attribute was set."
+          pattern = re.compile(r"    if not profile_artifact:\n        fail\(\n.*?\n        \)", re.S)
+          replacement = "    if not profile_artifact:\n        return struct(bundle_files = [])"
+          patched = []
+          for base, dirs, files in os.walk(root, followlinks=True):
+              dirs[:] = [d for d in dirs if d not in (".git",)]
+              if "provisioning_profile.bzl" not in files:
+                  continue
+              path = os.path.join(base, "provisioning_profile.bzl")
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      source = f.read()
+              except (OSError, UnicodeError):
+                  continue
+              if phrase not in source:
+                  continue
+              result, count = pattern.subn(replacement, source, count=1)
+              if count == 1:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(result)
+                  patched.append(path)
+          # rules_apple has a second independent device-profile guard in codesigning_support.bzl.
+          # With no profile, its signing helper already selects the ad-hoc identity; disable only
+          # the guard that rejects this supported profile-free ad-hoc path.
+          codesign_patched = []
+          for base, dirs, files in os.walk(root, followlinks=True):
+              dirs[:] = [d for d in dirs if d not in (".git",)]
+              if "codesigning_support.bzl" not in files:
+                  continue
+              path = os.path.join(base, "codesigning_support.bzl")
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      source = f.read()
+              except (OSError, UnicodeError):
+                  continue
+              if "The provisioning_profile attribute must be set for device " not in source:
+                  continue
+              message = "The provisioning_profile attribute must be set for device "
+              count = source.count(message)
+              message_index = source.find(message)
+              fail_index = source.rfind("fail(", 0, message_index)
+              if count == 1 and fail_index >= 0:
+                  result = source[:fail_index] + "print(" + source[fail_index + 5:]
+              else:
+                  result = source
+              if count != 1 or fail_index < 0:
+                  raise SystemExit("Found codesigning_support.bzl but could not patch its exact profile guard: " + path)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(result)
+              codesign_patched.append(path)
+          if not patched:
+              raise SystemExit("No active rules_apple provisioning partial was patched")
+          if not codesign_patched:
+              raise SystemExit("No active rules_apple codesigning profile guard was patched")
+          for path in patched:
+              print("Patched active rules_apple partial:", path)
+          for path in codesign_patched:
+              print("Patched active rules_apple codesigning guard:", path)
+          PY
+          build_telegram 2>&1 | tee "$GITHUB_WORKSPACE/telegram-build.log"
+
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          grep -hE "error:|ERROR:" telegram-build.log | sort -u | head -n 9 | while IFS= read -r line; do
+            echo "::error::${line:0:900}"
+          done
+
+      - name: Save Bazel build cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/telegram-bazel-cache
+          key: telegram-bazel-xcode27-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          IPA="$(find -L out Telegram-iOS/build/artifacts Telegram-iOS/bazel-bin/Telegram -maxdepth 2 -name '*.ipa' -type f -print 2>/dev/null | head -n 1 || true)"
+          test -n "$IPA"
+          STAGE="$(mktemp -d)"
+          unzip -q "$IPA" -d "$STAGE"
+          lipo -archs "$STAGE/Payload/Telegram.app/Telegram" | grep -qw arm64
+          mkdir -p result
+          cp "$IPA" result/Telegram-demo.ipa
+          shasum -a 256 result/Telegram-demo.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-demo
+          path: result/Telegram-demo.ipa
+          retention-days: 7
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: telegram-build.log
+          if-no-files-found: warn
+          retention-days: 7

@@ -174,7 +174,7 @@ func demoSeed(transaction: Transaction) -> AuthorizedAccountState {
             event: event
         ))
     }
-    let _ = transaction.addMessages(messages, location: .UpperHistoryBlock)
+    let _ = transaction.addMessages(messages, location: .InOrder)
     
     let lastId = Int32(history.count)
     transaction.resetIncomingReadStates([demoChatPeerId: [Namespaces.Message.Cloud: .idBased(maxIncomingReadId: lastId, maxOutgoingReadId: lastId, maxKnownId: lastId, count: 0, markedUnread: false)]])
@@ -279,7 +279,7 @@ private final class DemoPlayer {
                 transaction.applyOutgoingReadMaxId(top)
             }
             let message = demoMessage(id: demoNextMessageId(transaction), timestamp: Int32(Date().timeIntervalSince1970), incoming: incoming, event: event)
-            let _ = transaction.addMessages([message], location: .UpperHistoryBlock)
+            let _ = transaction.addMessages([message], location: .InOrder)
         }).start()
     }
 }

@@ -28,6 +28,26 @@ edit(core / "Account/Account.swift", [
      "                    if isUpdating && !demoOfflineMode {\n                        return .updating(proxy: proxyState)"),
 ])
 
+# The scenario player shows typing through the same manager as the real updates.
+edit(core / "Account/Account.swift", [
+    ("    private var peerInputActivityManager: PeerInputActivityManager!", "    private(set) var peerInputActivityManager: PeerInputActivityManager!"),
+])
+
+# A pressed inline button is answered by the scenario, not by the server.
+edit(core / "TelegramEngine/Messages/RequestMessageActionCallback.swift", [
+    ("func _internal_requestMessageActionCallback(account: Account, messageId: MessageId, isGame :Bool, password: String?, data: MemoryBuffer?) -> Signal<MessageActionCallbackResult, MessageActionCallbackError> {\n",
+     "func _internal_requestMessageActionCallback(account: Account, messageId: MessageId, isGame :Bool, password: String?, data: MemoryBuffer?) -> Signal<MessageActionCallbackResult, MessageActionCallbackError> {\n"
+     "    if demoOfflineMode {\n        demoButtonPressed(messageId: messageId, data: data)\n        return .single(.none)\n    }\n"),
+])
+
+# No warning badges on the tabs for permissions that were never asked for.
+edit(root / "ContactListUI/Sources/ContactsController.swift", [
+    (".contains(status) && !suppressed ? \"!\" : nil", ".contains(status) && !suppressed && !demoOfflineMode ? \"!\" : nil"),
+])
+edit(root / "TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift", [
+    ("hasWarning ? \"!\" : otherAccountsBadge", "hasWarning && !demoOfflineMode ? \"!\" : otherAccountsBadge"),
+])
+
 # History and the chat list start complete: nothing waits for the server.
 edit(core / "SyncCore/SyncCore_StandaloneAccountTransaction.swift", [
     ("    for peerNamespace in peerIdNamespacesWithInitialCloudMessageHoles {\n        messageHoles[",
@@ -66,6 +86,7 @@ edit(root / "TelegramUI/Sources/AppDelegate.swift", [
     ("                    self.mainWindow.viewController = context.rootController\n",
      "                    self.mainWindow.viewController = context.rootController\n"
      "                    if demoOfflineMode && firstTime {\n"
+     "                        demoStartPlayer(account: context.context.account)\n"
      "                        context.openChatWithPeerId(peerId: demoChatPeerId, threadId: nil, storyId: nil)\n"
      "                    }\n"),
 ])
